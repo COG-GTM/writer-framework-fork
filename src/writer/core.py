@@ -562,20 +562,24 @@ class StateProxy:
             child_mutation_flag, child_key = child_key[0], child_key[1:]
             return f"{child_mutation_flag}{base_key}.{child_key}"
 
-        # Serialising a value can mark further keys as mutated, so refresh when the set grows.
-        assigned_keys: Set[str] = set()
-        assigned_count = -1
+        # Serialising a value can mark further keys as mutated; once the set changes,
+        # fall back to checking markers directly for the remaining keys.
+        assigned_keys: Optional[Set[str]] = {k[1:] for k in self.mutated if k[0] == "+"}
+        assigned_count = len(self.mutated)
         for key, value in list(self.state.items()):
             if key.startswith("_"):
                 continue
 
-            if len(self.mutated) != assigned_count:
-                assigned_count = len(self.mutated)
-                assigned_keys = {k[1:] for k in self.mutated if k[0] == "+"}
+            if assigned_keys is not None and len(self.mutated) != assigned_count:
+                assigned_keys = None
+            if assigned_keys is not None:
+                assigned = key in assigned_keys
+            else:
+                assigned = f"+{key}" in self.mutated
 
             if isinstance(value, StateProxy):
                 escaped_key = self.escape_key(key)
-                if key in assigned_keys:
+                if assigned:
                     serialised_mutations[f"+{escaped_key}"] = None
                 value.initial_assignment = False
                 child_mutations = value.get_mutations_as_dict()
@@ -584,7 +588,7 @@ class StateProxy:
                 for child_key, child_mutation in child_mutations.items():
                     nested_key = carry_mutation_flag(escaped_key, child_key)
                     serialised_mutations[nested_key] = child_mutation
-            elif key in assigned_keys:
+            elif assigned:
                 try:
                     serialised_value = state_serialiser.serialise(value)
                 except BaseException:
