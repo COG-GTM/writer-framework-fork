@@ -562,10 +562,16 @@ class StateProxy:
             child_mutation_flag, child_key = child_key[0], child_key[1:]
             return f"{child_mutation_flag}{base_key}.{child_key}"
 
-        assigned_keys = {k[1:] for k in self.mutated if k[0] == "+"}
+        # Serialising a value can mark further keys as mutated, so refresh when the set grows.
+        assigned_keys: Set[str] = set()
+        assigned_count = -1
         for key, value in list(self.state.items()):
             if key.startswith("_"):
                 continue
+
+            if len(self.mutated) != assigned_count:
+                assigned_count = len(self.mutated)
+                assigned_keys = {k[1:] for k in self.mutated if k[0] == "+"}
 
             if isinstance(value, StateProxy):
                 escaped_key = self.escape_key(key)

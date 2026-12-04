@@ -23,6 +23,7 @@ from writer.core import (
     MutableValue,
     SessionManager,
     State,
+    StateProxy,
     StateSerialiser,
     StateSerialiserException,
     WriterState,
@@ -252,6 +253,21 @@ class TestStateProxy(unittest.TestCase):
 
         # Then
         assert a == {}
+
+    def test_mutation_raised_while_serialising_an_earlier_key_is_returned(self) -> None:
+        proxy = StateProxy({"first": None, "second": [1]})
+
+        class TouchesSecond:
+            def to_dict(self):
+                proxy["second"] += [2]
+                return {"ok": True}
+
+        proxy.get_mutations_as_dict()
+        proxy["first"] = TouchesSecond()
+
+        a = proxy.get_mutations_as_dict()
+
+        assert a == {"+first": {"ok": True}, "+second": [1, 2]}
 
 
 class TestState:
