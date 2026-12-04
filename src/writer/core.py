@@ -562,16 +562,15 @@ class StateProxy:
             child_mutation_flag, child_key = child_key[0], child_key[1:]
             return f"{child_mutation_flag}{base_key}.{child_key}"
 
+        assigned_keys = {k[1:] for k in self.mutated if k[0] == "+"}
         for key, value in list(self.state.items()):
             if key.startswith("_"):
                 continue
 
-            escaped_key = self.escape_key(key)
-            serialised_value = None
-
             if isinstance(value, StateProxy):
-                if f"+{key}" in self.mutated:
-                    serialised_mutations[f"+{escaped_key}"] = serialised_value
+                escaped_key = self.escape_key(key)
+                if key in assigned_keys:
+                    serialised_mutations[f"+{escaped_key}"] = None
                 value.initial_assignment = False
                 child_mutations = value.get_mutations_as_dict()
                 if child_mutations is None:
@@ -579,15 +578,15 @@ class StateProxy:
                 for child_key, child_mutation in child_mutations.items():
                     nested_key = carry_mutation_flag(escaped_key, child_key)
                     serialised_mutations[nested_key] = child_mutation
-            elif f"+{key}" in self.mutated:
+            elif key in assigned_keys:
                 try:
                     serialised_value = state_serialiser.serialise(value)
                 except BaseException:
                     raise ValueError(
                         f"""Couldn't serialise value of type "{ type(value) }" for key "{ key }"."""
                     )
-                serialised_mutations[f"+{escaped_key}"] = serialised_value
-            elif isinstance(value, MutableValue) is True and value.mutated():
+                serialised_mutations[f"+{self.escape_key(key)}"] = serialised_value
+            elif isinstance(value, MutableValue) and value.mutated():
                 try:
                     serialised_value = state_serialiser.serialise(value)
                     value.reset_mutation()
@@ -595,7 +594,7 @@ class StateProxy:
                     raise ValueError(
                         f"""Couldn't serialise value of type "{ type(value) }" for key "{ key }"."""
                     )
-                serialised_mutations[f"+{escaped_key}"] = serialised_value
+                serialised_mutations[f"+{self.escape_key(key)}"] = serialised_value
 
         deleted_keys = {self.escape_key(key) for key in self.mutated if key.startswith("-")}
         for key in deleted_keys:
