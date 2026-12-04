@@ -564,8 +564,8 @@ class StateProxy:
 
         # Serialising a value can mark further keys as mutated; once the set changes,
         # fall back to checking markers directly for the remaining keys.
-        assigned_keys: Optional[Set[str]] = {k[1:] for k in tuple(self.mutated) if k[0] == "+"}
         assigned_count = len(self.mutated)
+        assigned_keys: Optional[Set[str]] = {k[1:] for k in tuple(self.mutated) if k[0] == "+"}
         for key, value in list(self.state.items()):
             if key.startswith("_"):
                 continue
