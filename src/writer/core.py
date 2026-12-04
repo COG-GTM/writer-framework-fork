@@ -563,7 +563,8 @@ class StateProxy:
             return f"{child_mutation_flag}{base_key}.{child_key}"
 
         # Serialising a value can mark further keys as mutated; once the set changes,
-        # fall back to checking markers directly for the remaining keys.
+        # fall back to checking markers directly for the remaining keys. Markers hold
+        # f"+{key}", which can differ from the key for str subclasses, so those use it too.
         assigned_count = len(self.mutated)
         assigned_keys: Optional[Set[str]] = {k[1:] for k in tuple(self.mutated) if k[0] == "+"}
         for key, value in list(self.state.items()):
@@ -572,7 +573,7 @@ class StateProxy:
 
             if assigned_keys is not None and len(self.mutated) != assigned_count:
                 assigned_keys = None
-            if assigned_keys is not None:
+            if assigned_keys is not None and key.__class__ is str:
                 assigned = key in assigned_keys
             else:
                 assigned = f"+{key}" in self.mutated

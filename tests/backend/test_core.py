@@ -269,6 +269,16 @@ class TestStateProxy(unittest.TestCase):
 
         assert a == {"+first": {"ok": True}, "+second": [1, 2]}
 
+    def test_string_subclass_key_with_custom_format_is_returned(self) -> None:
+        class Key(str):
+            def __format__(self, spec):
+                return "formatted"
+
+        proxy = StateProxy({})
+        proxy[Key("raw")] = 1
+
+        assert proxy.get_mutations_as_dict() == {"+raw": 1}
+
 
 class TestState:
     def test_state_shema_set_dictionary_in_a_state_should_transform_it_in_state_proxy_and_trigger_mutation(
