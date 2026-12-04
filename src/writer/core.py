@@ -562,16 +562,26 @@ class StateProxy:
             child_mutation_flag, child_key = child_key[0], child_key[1:]
             return f"{child_mutation_flag}{base_key}.{child_key}"
 
+        # Serialising a value can mark further keys as mutated; once the set changes,
+        # fall back to checking markers directly for the remaining keys. Markers hold
+        # f"+{key}", which can differ from the key for str subclasses, so those use it too.
+        assigned_count = len(self.mutated)
+        assigned_keys: Optional[Set[str]] = {k[1:] for k in tuple(self.mutated) if k[0] == "+"}
         for key, value in list(self.state.items()):
             if key.startswith("_"):
                 continue
 
-            escaped_key = self.escape_key(key)
-            serialised_value = None
+            if assigned_keys is not None and len(self.mutated) != assigned_count:
+                assigned_keys = None
+            if assigned_keys is not None and key.__class__ is str:
+                assigned = key in assigned_keys
+            else:
+                assigned = f"+{key}" in self.mutated
 
             if isinstance(value, StateProxy):
-                if f"+{key}" in self.mutated:
-                    serialised_mutations[f"+{escaped_key}"] = serialised_value
+                escaped_key = self.escape_key(key)
+                if assigned:
+                    serialised_mutations[f"+{escaped_key}"] = None
                 value.initial_assignment = False
                 child_mutations = value.get_mutations_as_dict()
                 if child_mutations is None:
@@ -579,15 +589,15 @@ class StateProxy:
                 for child_key, child_mutation in child_mutations.items():
                     nested_key = carry_mutation_flag(escaped_key, child_key)
                     serialised_mutations[nested_key] = child_mutation
-            elif f"+{key}" in self.mutated:
+            elif assigned:
                 try:
                     serialised_value = state_serialiser.serialise(value)
                 except BaseException:
                     raise ValueError(
                         f"""Couldn't serialise value of type "{ type(value) }" for key "{ key }"."""
                     )
-                serialised_mutations[f"+{escaped_key}"] = serialised_value
-            elif isinstance(value, MutableValue) is True and value.mutated():
+                serialised_mutations[f"+{self.escape_key(key)}"] = serialised_value
+            elif isinstance(value, MutableValue) and value.mutated():
                 try:
                     serialised_value = state_serialiser.serialise(value)
                     value.reset_mutation()
@@ -595,7 +605,7 @@ class StateProxy:
                     raise ValueError(
                         f"""Couldn't serialise value of type "{ type(value) }" for key "{ key }"."""
                     )
-                serialised_mutations[f"+{escaped_key}"] = serialised_value
+                serialised_mutations[f"+{self.escape_key(key)}"] = serialised_value
 
         deleted_keys = {self.escape_key(key) for key in self.mutated if key.startswith("-")}
         for key in deleted_keys:
