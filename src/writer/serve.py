@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hmac
 import html
 import importlib.util
 import io
@@ -34,7 +35,7 @@ from urllib.parse import urlsplit
 
 import orjson
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import Mount
 from fastapi.staticfiles import StaticFiles
@@ -73,6 +74,9 @@ if typing.TYPE_CHECKING:
 MAX_WEBSOCKET_MESSAGE_SIZE = 201 * 1024 * 1024
 BLUEPRINT_API_EXECUTION_TIMEOUT_SECONDS = int(os.getenv("AGENT_BUILDER_BLUEPRINT_API_EXECUTION_TIMEOUT", "600"))
 BLUEPRINT_API_RETRY_TIMEOUT = int(os.getenv("AGENT_BUILDER_BLUEPRINT_API_RETRY_TIMEOUT", "10000"))
+PRIVATE_API_KEY_ENV_VAR = "WRITER_PRIVATE_API_KEY"
+BLUEPRINT_TRIGGER_TYPES = ("blueprints_apitrigger", "blueprints_crontrigger")
+LOCAL_HOSTNAMES = ("127.0.0.1", "localhost", "::1")
 
 
 class WriterState(typing.Protocol):
@@ -189,14 +193,54 @@ def get_asgi_app(
     cached_extension_paths = _get_extension_paths()
 
     def _check_origin_header(origin_header: Optional[str]) -> bool:
-        if serve_mode not in ("edit") or enable_remote_edit is True:
+        if serve_mode != "edit" or enable_remote_edit is True:
             return True
         if origin_header is None:
             return False
-        hostname = urlsplit(origin_header).hostname
-        if hostname in ("127.0.0.1", "localhost"):
-            return True
-        return False
+        return urlsplit(origin_header).hostname in LOCAL_HOSTNAMES
+
+    def _require_local_edit_request(request: Request) -> None:
+        """
+        Guard for builder-only routes. Requires edit mode and, unless remote edit
+        is enabled, a local Origin (a missing Origin is rejected) and a local Host
+        header (defeats DNS rebinding).
+        """
+        if serve_mode != "edit":
+            raise HTTPException(status_code=403, detail={"summary": "Invalid mode. Expected 'edit'"})
+        if enable_remote_edit is True:
+            return
+        host = urlsplit(f"//{request.headers.get('host', '')}").hostname
+        if host not in LOCAL_HOSTNAMES or not _check_origin_header(request.headers.get("origin")):
+            raise HTTPException(
+                status_code=403,
+                detail={"summary": "Incorrect origin. Only local origins are allowed."},
+            )
+
+    def _require_private_api_auth(request: Request) -> None:
+        """
+        Guard for /private/api/* routes, which run in both modes. Rejects
+        cross-origin browser requests and requires a bearer token matching
+        WRITER_PRIVATE_API_KEY. Fails closed when the key isn't configured.
+        """
+        origin = request.headers.get("origin")
+        if origin is not None and urlsplit(origin).netloc != request.headers.get("host"):
+            raise HTTPException(status_code=403, detail="Cross-origin requests are not allowed.")
+        expected_key = os.getenv(PRIVATE_API_KEY_ENV_VAR)
+        if not expected_key:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Private API is disabled. Set {PRIVATE_API_KEY_ENV_VAR} to enable it.",
+            )
+        scheme, _, provided_key = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(
+            provided_key.strip().encode("utf-8"), expected_key.encode("utf-8")
+        ):
+            raise HTTPException(
+                status_code=401, detail="Unauthorized.", headers={"WWW-Authenticate": "Bearer"}
+            )
+
+    edit_only = [Depends(_require_local_edit_request)]
+    private_api = [Depends(_require_private_api_auth)]
 
     # Init
 
@@ -254,10 +298,8 @@ def get_asgi_app(
         
         return {"status": "ok"}
 
-    @app.get("/api/export")
+    @app.post("/api/export", dependencies=edit_only)
     async def export_zip():
-        if serve_mode != "edit":
-            raise HTTPException(status_code=403, detail="Invalid mode.")
         exported_zip_stream = app_runner.export_zip()
         return StreamingResponse(
             exported_zip_stream,
@@ -267,10 +309,8 @@ def get_asgi_app(
             }
         )
 
-    @app.post("/api/import")
+    @app.post("/api/import", dependencies=edit_only)
     async def import_zip(file: UploadFile = File(...)):
-        if serve_mode != "edit":
-            raise HTTPException(status_code=403, detail={"summary": "Invalid mode. Expected 'edit'"})
         if not file.filename or not file.filename.endswith(".zip"):
             raise HTTPException(status_code=400, detail={"summary": "Only .zip files are supported."})
 
@@ -293,7 +333,7 @@ def get_asgi_app(
         except ValueError as e:
             raise HTTPException(status_code=400, detail={"summary": "Invalid archive contents", "details": traceback.format_exc()}) from e
 
-    @app.post("/api/autogen")
+    @app.post("/api/autogen", dependencies=edit_only)
     async def autogen(requestBody: AutogenRequestBody, request: Request):
         import writer.autogen
         agent_token_header = request.headers.get('x-agent-token')
@@ -303,7 +343,7 @@ def get_asgi_app(
             agent_token_header
             )
 
-    @app.post("/api/data/retrieve")
+    @app.post("/api/data/retrieve", dependencies=edit_only)
     async def retrieve_data(requestBody: RetrieveDataRequestBody) -> RetrieveDataResponseBody:
         from writer.keyvalue_storage import writer_kv_storage
 
@@ -324,7 +364,7 @@ def get_asgi_app(
 
         return RetrieveDataResponseBody(result={k: v["data"] for k, v in kv_pairs})
 
-    @app.post("/api/data/delete")
+    @app.post("/api/data/delete", dependencies=edit_only)
     async def delete_data(requestBody: DeleteDataRequestBody) -> None:
         from writer.keyvalue_storage import writer_kv_storage
 
@@ -385,28 +425,31 @@ def get_asgi_app(
 
     # Jobs
 
-    async def _get_payload_as_json(request: Request):
-        payload = None
+    async def _get_payload_as_json(request: Request) -> Optional[Dict[str, Any]]:
+        content_type = request.headers.get("content-type", "")
+        if content_type.split(";")[0].strip().lower() != "application/json":
+            raise HTTPException(status_code=415, detail="Content-Type must be application/json.")
         body = await request.body()
         if not body:
             return None
         try:
-            payload = await request.json()
-        except json.JSONDecodeError:
+            payload = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
             raise HTTPException(status_code=400, detail="Cannot parse the payload.")
+        if payload is not None and not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Payload must be a JSON object.")
         return payload
-    
+
     def is_blueprint_triggerable(app_runner: AppRunner, blueprint_id: str) -> bool:
         """Check if blueprint has at least one supported trigger (API or Cron)."""
         if not app_runner.bmc_components:
             return False
-        supported_triggers = ("blueprints_apitrigger", "blueprints_crontrigger")
         return any(
-            comp["type"] in supported_triggers and comp.get("parentId") == blueprint_id
+            comp["type"] in BLUEPRINT_TRIGGER_TYPES and comp.get("parentId") == blueprint_id
             for comp in app_runner.bmc_components.values()
         )
 
-    @app.get("/private/api/blueprints")
+    @app.get("/private/api/blueprints", dependencies=private_api)
     async def get_blueprints(request: Request):
         """
         Returns a list of blueprints available in the agent.
@@ -426,7 +469,7 @@ def get_asgi_app(
 
         return JSONResponse(content=blueprints)
 
-    @app.get("/private/api/cron-triggers")
+    @app.get("/private/api/cron-triggers", dependencies=private_api)
     async def get_cron_triggers(request: Request):
         """
         Returns a list of Cron Trigger blocks.
@@ -450,7 +493,7 @@ def get_asgi_app(
 
         return JSONResponse(content=cron_triggers, status_code=200)
 
-    @app.post("/private/api/blueprint/{blueprint_id}")
+    @app.post("/private/api/blueprint/{blueprint_id}", dependencies=private_api)
     async def create_blueprint_job(blueprint_id: str, request: Request, response: Response, branch_id: Optional[str] = None):
         # Keep-alive interval for SSE streaming
         KEEPALIVE_INTERVAL = 15
@@ -477,10 +520,10 @@ def get_asgi_app(
         # --- Blueprint discovery logic ---
 
         def check_blueprint(app_runner: AppRunner, blueprint_id: str) -> bool:
-            # Locate blueprint component by its key
             if not app_runner.bmc_components:
                 return False
-            return blueprint_id in app_runner.bmc_components
+            component = app_runner.bmc_components.get(blueprint_id)
+            return bool(component and component.get("type") == "blueprints_blueprint")
 
         # --- Result serialization (recursive) ---
 
@@ -515,8 +558,11 @@ def get_asgi_app(
                 await queue.put(await format_event("status", {"status": "initializing", "msg": "Initializing session..."}))
 
                 # Validate session & credentials
+                session_headers = {
+                    k: v for k, v in request.headers.items() if k != "authorization"
+                }
                 session_id = await init_session_and_validate(
-                    app_runner, dict(request.cookies), dict(request.headers)
+                    app_runner, dict(request.cookies), session_headers
                 )
 
                 await queue.put(await format_event("status", {"status": "validating", "msg": "Validating blueprint..."}))
@@ -532,7 +578,7 @@ def get_asgi_app(
                     }))
                     return
 
-                if not branch_id and not is_blueprint_triggerable(app_runner, blueprint_id):
+                if not is_blueprint_triggerable(app_runner, blueprint_id):
                     await queue.put(await format_event("error", {
                         "msg": f"Blueprint '{blueprint_id}' lacks a supported trigger (API or Cron).",
                         "finished_at": int(time.time())
@@ -541,9 +587,13 @@ def get_asgi_app(
 
                 if branch_id:
                     block = app_runner.bmc_components.get(branch_id)
-                    if not block:
+                    if (
+                        not block
+                        or block.get("type") not in BLUEPRINT_TRIGGER_TYPES
+                        or block.get("parentId") != blueprint_id
+                    ):
                         await queue.put(await format_event("error", {
-                            "msg": f"Block '{branch_id}' was not found.",
+                            "msg": f"Block '{branch_id}' is not an API or Cron trigger of blueprint '{blueprint_id}'.",
                             "finished_at": int(time.time())
                         }))
                         return
@@ -558,9 +608,9 @@ def get_asgi_app(
                             isSafe=True,
                             handler="run_blueprint_via_api",
                             payload={
+                                **(payload or {}),
                                 "blueprint_id": blueprint_id,
                                 "branch_id": branch_id,
-                                **(payload or {})
                             },
                         )
                     )
@@ -642,8 +692,6 @@ def get_asgi_app(
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Headers": "Cache-Control",
             },
         )
 

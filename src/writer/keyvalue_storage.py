@@ -2,6 +2,7 @@ import logging
 import os
 from functools import partial
 from typing import Any, Dict, List, Literal, Optional, Protocol
+from urllib.parse import quote
 
 import httpx
 
@@ -40,8 +41,14 @@ class KeyValueStorage:
         org_id = os.getenv("WRITER_ORG_ID")
         return (agent_id, org_id)
 
+    @staticmethod
+    def _key_path(key: str) -> str:
+        if key in ("", ".", ".."):
+            raise ValueError(f"Invalid key: {key!r}")
+        return quote(key, safe="")
+
     def get(self, key: str, type_: Literal["data", "secret"]) -> Dict[str, Any]:
-        return self._request(partial(self._client.get, url=f"{self.api_url}/agent_{type_}/{key}")).json()
+        return self._request(partial(self._client.get, url=f"{self.api_url}/agent_{type_}/{self._key_path(key)}")).json()
 
     def get_data_keys(self) -> List[str]:
         return self._request(partial(self._client.get, url=f"{self.api_url}/agent_data")).json()["keys"]
@@ -58,10 +65,10 @@ class KeyValueStorage:
         return self._request(partial(self._client.post, url=f"{self.api_url}/agent_data", json={"key": key, "data": data}))
 
     def _update(self, key: str, data: Any) -> httpx.Response:
-        return self._request(partial(self._client.put, url=f"{self.api_url}/agent_data/{key}", json={"data": data}))
+        return self._request(partial(self._client.put, url=f"{self.api_url}/agent_data/{self._key_path(key)}", json={"data": data}))
 
     def delete(self, key: str) -> Dict[str, str]:
-        self._request(partial(self._client.delete, url=f"{self.api_url}/agent_data/{key}"))
+        self._request(partial(self._client.delete, url=f"{self.api_url}/agent_data/{self._key_path(key)}"))
         return {"key": key}
 
     def _request(self, request_func: _WrappedRequestFunc) -> httpx.Response:
