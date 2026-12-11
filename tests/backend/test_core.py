@@ -729,13 +729,23 @@ class TestWriterState:
 
 
 @pytest.fixture
-def internal_resource_urls(tmp_path):
+def internal_resource_urls(tmp_path, monkeypatch):
     """
     URLs of resources only the server can reach: a local file, an internal HTTP
     service and an FTP URL. The event deserialiser must never fetch any of them.
     """
     import http.server
     import threading
+    import urllib.request
+
+    fetched = []
+    real_urlopen = urllib.request.urlopen
+
+    def recording_urlopen(url, *args, **kwargs):
+        fetched.append(url)
+        return real_urlopen(url, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", recording_urlopen)
 
     secret_file = tmp_path / "secret.txt"
     secret_file.write_text("top secret")
@@ -761,6 +771,7 @@ def internal_resource_urls(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+    assert fetched == [], f"server-side fetch attempted: {fetched}"
 
 
 class TestEventDeserialiser:
