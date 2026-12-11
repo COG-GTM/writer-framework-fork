@@ -945,6 +945,15 @@ class TestEventDeserialiser:
         self.ed.transform(ev)
         assert ev.payload[0].get("data") == b"abcd"
 
+    def test_file_change_accepts_line_wrapped_base64_data_url(self) -> None:
+        ev = WriterEvent(
+            type="wf-file-change",
+            instancePath=self.root_instance_path,
+            payload=[{"name": "x.txt", "type": "text/plain", "data": "data:text/plain;base64,YWJj%0D%0AZA=="}],
+        )
+        self.ed.transform(ev)
+        assert ev.payload[0].get("data") == b"abcd"
+
     def test_file_change_rejects_data_url_without_comma(self) -> None:
         ev = WriterEvent(
             type="wf-file-change",

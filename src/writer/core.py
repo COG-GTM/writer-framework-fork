@@ -1674,7 +1674,7 @@ def _decode_data_url(url: Any) -> bytes:
     if not separator and header:
         raise ValueError("Malformed data: URL.")
     if header.lower().endswith(";base64"):
-        payload = urllib.parse.unquote(payload)
+        payload = "".join(urllib.parse.unquote(payload).split())
         if len(payload) // 4 * 3 > MAX_DATA_URL_DECODED_BYTES + 2:
             raise ValueError("Data URL exceeds the maximum allowed size.")
         data = base64.b64decode(payload, validate=True)
