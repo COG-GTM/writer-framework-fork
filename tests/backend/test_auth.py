@@ -127,7 +127,7 @@ class TestAuth:
     def test_oidc_host_header_cannot_make_route_public(self, monkeypatch):
         app = _oidc_app(monkeypatch)
         with fastapi.testclient.TestClient(app) as client:
-            res = client.get("/protected", headers={"host": "testserver/static"}, follow_redirects=False)
+            res = client.get("/protected", headers={"host": "testserver/authorize#"}, follow_redirects=False)
             assert res.status_code in (302, 307)
 
     def test_oidc_accepts_session_cookie_issued_by_callback(self, monkeypatch):
