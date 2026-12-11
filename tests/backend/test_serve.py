@@ -11,6 +11,9 @@ from fastapi import FastAPI
 
 from tests.backend import test_app_dir, test_multiapp_dir
 
+PRIVATE_API_KEY = "test-private-api-key"
+PRIVATE_API_HEADERS = {"Authorization": f"Bearer {PRIVATE_API_KEY}"}
+
 
 def parse_sse_stream(response):
     """
@@ -247,13 +250,14 @@ class TestServe:
                 "afterDeprecationCutoffAbv2",
             }
 
-    def test_get_cron_triggers_api(self):
+    def test_get_cron_triggers_api(self, monkeypatch):
         """
         Test that the cron triggers API endpoint returns a list of cron trigger blocks.
         """
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
         asgi_app = writer.serve.get_asgi_app(test_app_dir, "run")
         with fastapi.testclient.TestClient(asgi_app) as client:
-            res = client.get("/private/api/cron-triggers")
+            res = client.get("/private/api/cron-triggers", headers=PRIVATE_API_HEADERS)
             assert res.status_code == 200
             cron_triggers = res.json()
             assert isinstance(cron_triggers, list)
@@ -268,12 +272,13 @@ class TestServe:
     def test_create_blueprint_job_api(self, monkeypatch):
         asgi_app = writer.serve.get_asgi_app(test_app_dir, "run")
         monkeypatch.setenv("WRITER_SECRET_KEY", "abc")
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
         blueprint_id = "8ffkuce0ermsm9dr"
 
         with fastapi.testclient.TestClient(asgi_app) as client:
             with client.stream("POST", f"/private/api/blueprint/{blueprint_id}",
                                 json={"proposedSessionId": None},
-                                headers={"Content-Type": "application/json"}) as response:
+                                headers={"Content-Type": "application/json", **PRIVATE_API_HEADERS}) as response:
 
                 assert response.status_code == 200
                 assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
@@ -297,12 +302,13 @@ class TestServe:
     def test_create_blueprint_job_api_error_handling(self, monkeypatch):
         asgi_app = writer.serve.get_asgi_app(test_app_dir, "run")
         monkeypatch.setenv("WRITER_SECRET_KEY", "abc")
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
 
         with fastapi.testclient.TestClient(asgi_app) as client:
             with client.stream(
                 "POST", "/private/api/blueprint/nonexistent",
                 json={"proposedSessionId": None},
-                headers={"Content-Type": "application/json"}
+                headers={"Content-Type": "application/json", **PRIVATE_API_HEADERS}
             ) as response:
 
                 assert response.status_code == 200
@@ -318,13 +324,14 @@ class TestServe:
     def test_create_blueprint_job_api_streaming_events(self, monkeypatch):
         asgi_app = writer.serve.get_asgi_app(test_app_dir, "run")
         monkeypatch.setenv("WRITER_SECRET_KEY", "abc")
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
         blueprint_id = "8ffkuce0ermsm9dr"
 
         with fastapi.testclient.TestClient(asgi_app) as client:
             with client.stream(
                 "POST", f"/private/api/blueprint/{blueprint_id}",
                 json={"proposedSessionId": None},
-                headers={"Content-Type": "application/json"}
+                headers={"Content-Type": "application/json", **PRIVATE_API_HEADERS}
             ) as response:
 
                 events = parse_sse_stream(response)
@@ -406,3 +413,158 @@ class TestServe:
             response_json = res.json()
             assert response_json["status"] == "error"
             assert "Project saver process is not running" in response_json["message"]
+
+
+LOCAL_BUILDER_HEADERS = {"Host": "127.0.0.1:4005", "Origin": "http://127.0.0.1:4005"}
+EDIT_ONLY_ROUTES = [
+    ("POST", "/api/export", {}),
+    ("POST", "/api/data/retrieve", {"json": {}}),
+    ("POST", "/api/data/delete", {"json": {"keys": ["k1"]}}),
+    ("POST", "/api/autogen", {"json": {"description": "x"}}),
+    ("POST", "/api/import", {"files": {"file": ("a.zip", b"PK", "application/zip")}}),
+]
+PRIVATE_API_ROUTES = [
+    ("GET", "/private/api/blueprints", {}),
+    ("GET", "/private/api/cron-triggers", {}),
+    ("POST", "/private/api/blueprint/m4gycroojx6am4cq", {"json": {}}),
+]
+
+
+@pytest.fixture(scope="class")
+def run_client():
+    asgi_app = writer.serve.get_asgi_app(test_app_dir, "run")
+    with fastapi.testclient.TestClient(asgi_app) as client:
+        yield client
+
+
+@pytest.fixture
+def journal_run_client(mock_kv_storage, monkeypatch):
+    monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
+    asgi_app = writer.serve.get_asgi_app(test_app_dir, "run")
+    with fastapi.testclient.TestClient(asgi_app) as client:
+        yield client
+
+
+@pytest.fixture(scope="class")
+def edit_client():
+    asgi_app = writer.serve.get_asgi_app(test_app_dir, "edit")
+    with fastapi.testclient.TestClient(asgi_app) as client:
+        yield client
+
+
+class TestEditOnlyRouteGuard:
+
+    @pytest.mark.parametrize("method,path,kwargs", EDIT_ONLY_ROUTES)
+    def test_refused_outside_edit_mode(self, run_client, method, path, kwargs):
+        res = run_client.request(method, path, headers=LOCAL_BUILDER_HEADERS, **kwargs)
+        assert res.status_code == 403
+
+    @pytest.mark.parametrize("method,path,kwargs", EDIT_ONLY_ROUTES)
+    @pytest.mark.parametrize("headers", [
+        {"Host": "127.0.0.1:4005", "Origin": "https://attacker.example"},
+        {"Host": "127.0.0.1:4005"},
+        {"Host": "127.0.0.1:4005", "Origin": "null"},
+        {"Host": "rebind.attacker.example:4005", "Origin": "http://localhost:4005"},
+    ], ids=["foreign-origin", "missing-origin", "null-origin", "foreign-host"])
+    def test_refused_from_foreign_or_missing_origin(self, edit_client, method, path, kwargs, headers):
+        res = edit_client.request(method, path, headers=headers, **kwargs)
+        assert res.status_code == 403
+
+    def test_data_routes_allowed_from_local_builder(self, edit_client, mock_kv_storage, monkeypatch):
+        import writer.keyvalue_storage
+        monkeypatch.setattr(writer.keyvalue_storage, "writer_kv_storage", mock_kv_storage)
+        mock_kv_storage.save("k1", {"data": "v1"})
+
+        res = edit_client.post("/api/data/retrieve", json={}, headers=LOCAL_BUILDER_HEADERS)
+        assert res.status_code == 200
+        assert res.json() == {"result": {"k1": "v1"}}
+
+        res = edit_client.post("/api/data/delete", json={"keys": ["k1"]}, headers=LOCAL_BUILDER_HEADERS)
+        assert res.status_code == 200
+        assert mock_kv_storage.get_data_keys() == []
+
+    def test_export_allowed_from_local_builder(self, edit_client):
+        res = edit_client.post("/api/export", headers=LOCAL_BUILDER_HEADERS)
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "application/x-zip-compressed"
+
+
+class TestPrivateApiGuard:
+
+    @pytest.mark.parametrize("method,path,kwargs", PRIVATE_API_ROUTES)
+    def test_refused_without_auth(self, run_client, monkeypatch, method, path, kwargs):
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
+        assert run_client.request(method, path, **kwargs).status_code == 401
+        wrong = {"Authorization": "Bearer wrong"}
+        assert run_client.request(method, path, headers=wrong, **kwargs).status_code == 401
+
+    @pytest.mark.parametrize("method,path,kwargs", PRIVATE_API_ROUTES)
+    def test_refused_when_key_not_configured(self, run_client, monkeypatch, method, path, kwargs):
+        monkeypatch.delenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, raising=False)
+        res = run_client.request(method, path, headers=PRIVATE_API_HEADERS, **kwargs)
+        assert res.status_code == 403
+
+    @pytest.mark.parametrize("method,path,kwargs", PRIVATE_API_ROUTES)
+    def test_refused_from_foreign_origin(self, run_client, monkeypatch, method, path, kwargs):
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
+        headers = {**PRIVATE_API_HEADERS, "Origin": "https://attacker.example"}
+        assert run_client.request(method, path, headers=headers, **kwargs).status_code == 403
+
+    def test_blueprint_job_requires_json_content_type(self, run_client, monkeypatch):
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
+        res = run_client.post(
+            "/private/api/blueprint/m4gycroojx6am4cq",
+            content=b"{}",
+            headers={**PRIVATE_API_HEADERS, "Content-Type": "text/plain"},
+        )
+        assert res.status_code == 415
+
+    def test_key_header_works_alongside_other_authorization(self, run_client, monkeypatch):
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
+        headers = {"X-Writer-Private-Api-Key": PRIVATE_API_KEY, "Authorization": "Basic dXNlcjpwYXNz"}
+        assert run_client.get("/private/api/blueprints", headers=headers).status_code == 200
+        headers["X-Writer-Private-Api-Key"] = "wrong"
+        assert run_client.get("/private/api/blueprints", headers=headers).status_code == 401
+
+    def test_blueprint_job_accepts_empty_body_without_content_type(self, run_client, monkeypatch):
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
+        with run_client.stream(
+            "POST", "/private/api/blueprint/m4gycroojx6am4cq", headers=PRIVATE_API_HEADERS
+        ) as response:
+            assert response.status_code == 200
+            assert parse_sse_stream(response)[-1][0] != "error"
+
+    def test_blueprint_job_has_no_wildcard_cors(self, run_client, monkeypatch):
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
+        with run_client.stream(
+            "POST", "/private/api/blueprint/m4gycroojx6am4cq", json={}, headers=PRIVATE_API_HEADERS
+        ) as response:
+            assert response.status_code == 200
+            assert "access-control-allow-origin" not in response.headers
+            parse_sse_stream(response)
+
+    @pytest.mark.parametrize("blueprint_id,branch_id", [
+        ("m4gycroojx6am4cq", "pa448833kc2pis3a"),  # non-trigger block of the blueprint
+        ("m4gycroojx6am4cq", "lsoe57jb2dfbnj76"),  # API trigger of another blueprint
+    ])
+    def test_branch_must_be_trigger_of_blueprint(self, journal_run_client, mock_kv_storage, blueprint_id, branch_id):
+        with journal_run_client.stream(
+            "POST", f"/private/api/blueprint/{blueprint_id}?branch_id={branch_id}",
+            json={}, headers=PRIVATE_API_HEADERS,
+        ) as response:
+            events = parse_sse_stream(response)
+        event_type, payload = events[-1]
+        assert event_type == "error"
+        assert "not an API or Cron trigger" in payload["msg"]
+        assert len(mock_kv_storage._data_storage) == 0
+
+    def test_body_cannot_override_validated_ids(self, journal_run_client, mock_kv_storage):
+        with journal_run_client.stream(
+            "POST", "/private/api/blueprint/m4gycroojx6am4cq",
+            json={"blueprint_id": "8ffkuce0ermsm9dr", "branch_id": "pa448833kc2pis3a"},
+            headers=PRIVATE_API_HEADERS,
+        ) as response:
+            parse_sse_stream(response)
+        entry = mock_kv_storage._data_storage.values()[0]
+        assert entry["blueprintId"] == "m4gycroojx6am4cq"
+        assert entry["trigger"]["component"]["id"] == "qfqpqmjdpzuu8fe9"
