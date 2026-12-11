@@ -146,6 +146,13 @@ class TestAuth:
             res = client.get("/protected", follow_redirects=False)
             assert res.status_code in (302, 307)
 
+    def test_oidc_get_on_init_does_not_consume_grant(self, monkeypatch):
+        app = _oidc_app(monkeypatch)
+        with fastapi.testclient.TestClient(app) as client:
+            client.get("/authorize?code=abc&state=xyz", follow_redirects=False)
+            assert client.get("/api/init", follow_redirects=False).status_code == 405
+            assert client.post("/api/init", follow_redirects=False).status_code == 200
+
     def test_oidc_does_not_issue_session_rejected_by_app(self, monkeypatch):
         app = _oidc_app(monkeypatch, init_status="error")
         with fastapi.testclient.TestClient(app) as client:

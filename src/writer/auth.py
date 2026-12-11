@@ -249,7 +249,7 @@ class Oidc(Auth):
                 response: Response = await call_next(request)
                 return response
             elif session is not None and self._is_issued_session(session):
-                if request.url.path == init_session_path:
+                if request.url.path == init_session_path and request.method == "POST":
                     # /api/init consumes the cookie (and deletes it), so the grant is single-use
                     self.issued_sessions.pop(session, None)
                 return await call_next(request)
