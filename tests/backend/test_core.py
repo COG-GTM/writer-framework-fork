@@ -945,6 +945,15 @@ class TestEventDeserialiser:
         self.ed.transform(ev)
         assert ev.payload[0].get("data") == b"abcd"
 
+    def test_file_change_rejects_data_url_without_comma(self) -> None:
+        ev = WriterEvent(
+            type="wf-file-change",
+            instancePath=self.root_instance_path,
+            payload=[{"name": "x.txt", "type": "text/plain", "data": "data:text/plain;base64"}],
+        )
+        with pytest.raises(RuntimeError):
+            self.ed.transform(ev)
+
     def test_file_change_accepts_uppercase_data_url_scheme(self) -> None:
         ev = WriterEvent(
             type="wf-file-change",

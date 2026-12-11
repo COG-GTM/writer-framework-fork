@@ -1670,7 +1670,9 @@ def _decode_data_url(url: Any) -> bytes:
     """
     if not isinstance(url, str) or url[:5].lower() != "data:":
         raise ValueError("Only data: URLs are accepted.")
-    header, _, payload = url[len("data:"):].partition(",")
+    header, separator, payload = url[len("data:"):].partition(",")
+    if not separator and header:
+        raise ValueError("Malformed data: URL.")
     if header.lower().endswith(";base64"):
         payload = urllib.parse.unquote(payload)
         if len(payload) // 4 * 3 > MAX_DATA_URL_DECODED_BYTES + 2:
