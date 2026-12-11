@@ -75,6 +75,7 @@ MAX_WEBSOCKET_MESSAGE_SIZE = 201 * 1024 * 1024
 BLUEPRINT_API_EXECUTION_TIMEOUT_SECONDS = int(os.getenv("AGENT_BUILDER_BLUEPRINT_API_EXECUTION_TIMEOUT", "600"))
 BLUEPRINT_API_RETRY_TIMEOUT = int(os.getenv("AGENT_BUILDER_BLUEPRINT_API_RETRY_TIMEOUT", "10000"))
 PRIVATE_API_KEY_ENV_VAR = "WRITER_PRIVATE_API_KEY"
+PRIVATE_API_KEY_HEADER = "x-writer-private-api-key"
 BLUEPRINT_TRIGGER_TYPES = ("blueprints_apitrigger", "blueprints_crontrigger")
 LOCAL_HOSTNAMES = ("127.0.0.1", "localhost", "::1")
 
@@ -219,8 +220,9 @@ def get_asgi_app(
     def _require_private_api_auth(request: Request) -> None:
         """
         Guard for /private/api/* routes, which run in both modes. Rejects
-        cross-origin browser requests and requires a bearer token matching
-        WRITER_PRIVATE_API_KEY. Fails closed when the key isn't configured.
+        cross-origin browser requests and requires WRITER_PRIVATE_API_KEY, sent as
+        X-Writer-Private-Api-Key (works alongside Basic Auth) or as a bearer
+        token. Fails closed when the key isn't configured.
         """
         origin = request.headers.get("origin")
         if origin is not None and urlsplit(origin).netloc != request.headers.get("host"):
@@ -231,10 +233,12 @@ def get_asgi_app(
                 status_code=403,
                 detail=f"Private API is disabled. Set {PRIVATE_API_KEY_ENV_VAR} to enable it.",
             )
-        scheme, _, provided_key = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not hmac.compare_digest(
-            provided_key.strip().encode("utf-8"), expected_key.encode("utf-8")
-        ):
+        provided_key = request.headers.get(PRIVATE_API_KEY_HEADER)
+        request.state.private_api_key_in_authorization = provided_key is None
+        if provided_key is None:
+            scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
+            provided_key = bearer if scheme.lower() == "bearer" else ""
+        if not hmac.compare_digest(provided_key.strip().encode("utf-8"), expected_key.encode("utf-8")):
             raise HTTPException(
                 status_code=401, detail="Unauthorized.", headers={"WWW-Authenticate": "Bearer"}
             )
@@ -426,12 +430,12 @@ def get_asgi_app(
     # Jobs
 
     async def _get_payload_as_json(request: Request) -> Optional[Dict[str, Any]]:
-        content_type = request.headers.get("content-type", "")
-        if content_type.split(";")[0].strip().lower() != "application/json":
-            raise HTTPException(status_code=415, detail="Content-Type must be application/json.")
         body = await request.body()
         if not body:
             return None
+        content_type = request.headers.get("content-type", "")
+        if content_type.split(";")[0].strip().lower() != "application/json":
+            raise HTTPException(status_code=415, detail="Content-Type must be application/json.")
         try:
             payload = json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -558,8 +562,11 @@ def get_asgi_app(
                 await queue.put(await format_event("status", {"status": "initializing", "msg": "Initializing session..."}))
 
                 # Validate session & credentials
+                credential_headers = {PRIVATE_API_KEY_HEADER}
+                if getattr(request.state, "private_api_key_in_authorization", False):
+                    credential_headers.add("authorization")
                 session_headers = {
-                    k: v for k, v in request.headers.items() if k != "authorization"
+                    k: v for k, v in request.headers.items() if k not in credential_headers
                 }
                 session_id = await init_session_and_validate(
                     app_runner, dict(request.cookies), session_headers

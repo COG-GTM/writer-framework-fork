@@ -519,6 +519,21 @@ class TestPrivateApiGuard:
         )
         assert res.status_code == 415
 
+    def test_key_header_works_alongside_other_authorization(self, run_client, monkeypatch):
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
+        headers = {"X-Writer-Private-Api-Key": PRIVATE_API_KEY, "Authorization": "Basic dXNlcjpwYXNz"}
+        assert run_client.get("/private/api/blueprints", headers=headers).status_code == 200
+        headers["X-Writer-Private-Api-Key"] = "wrong"
+        assert run_client.get("/private/api/blueprints", headers=headers).status_code == 401
+
+    def test_blueprint_job_accepts_empty_body_without_content_type(self, run_client, monkeypatch):
+        monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
+        with run_client.stream(
+            "POST", "/private/api/blueprint/m4gycroojx6am4cq", headers=PRIVATE_API_HEADERS
+        ) as response:
+            assert response.status_code == 200
+            assert parse_sse_stream(response)[-1][0] != "error"
+
     def test_blueprint_job_has_no_wildcard_cors(self, run_client, monkeypatch):
         monkeypatch.setenv(writer.serve.PRIVATE_API_KEY_ENV_VAR, PRIVATE_API_KEY)
         with run_client.stream(
