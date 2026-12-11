@@ -1,4 +1,5 @@
 import base64
+import types
 
 import fastapi
 import fastapi.testclient
@@ -30,7 +31,7 @@ def _basic_auth_header(username: str, password: str) -> dict:
     return {"Authorization": f"Basic {token}"}
 
 
-def _oidc_app(monkeypatch):
+def _oidc_app(monkeypatch, init_status: str = "ok"):
     app = _protected_app()
     oidc = auth.Oidc(
         client_id="client-id",
@@ -44,7 +45,7 @@ def _oidc_app(monkeypatch):
 
     class FakeAppRunner:
         async def init_session(self, payload):
-            return None
+            return types.SimpleNamespace(status=init_status)
 
     monkeypatch.setattr(writer.serve, "app_runner", lambda asgi_app: FakeAppRunner())
     return app
@@ -144,6 +145,21 @@ class TestAuth:
             assert client.post("/api/init", follow_redirects=False).status_code == 200
             res = client.get("/protected", follow_redirects=False)
             assert res.status_code in (302, 307)
+
+    def test_oidc_does_not_issue_session_rejected_by_app(self, monkeypatch):
+        app = _oidc_app(monkeypatch, init_status="error")
+        with fastapi.testclient.TestClient(app) as client:
+            res = client.get("/authorize?code=abc&state=xyz", follow_redirects=False)
+            assert res.status_code == 401
+            assert res.cookies.get("session") is None
+
+    def test_basicauth_accepts_extra_spaces_after_scheme(self):
+        app = _protected_app()
+        auth.BasicAuth(login="admin", password="admin", delay_after_failure=0).register(app)
+        token = _basic_auth_header("admin", "admin")["Authorization"].split(" ", 1)[1]
+        with fastapi.testclient.TestClient(app) as client:
+            res = client.get("/protected", headers={"Authorization": f"Basic   {token}"})
+            assert res.status_code == 200
 
     def test_basicauth_without_configured_credentials_rejects(self):
         app = _protected_app()

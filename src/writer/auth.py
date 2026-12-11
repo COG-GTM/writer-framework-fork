@@ -123,7 +123,7 @@ class BasicAuth(Auth):
                     return HTMLResponse("", status.HTTP_401_UNAUTHORIZED, {"WWW-Authenticate": "Basic"})
 
                 try:
-                    username, password = base64.b64decode(data, validate=True).decode().split(':', 1)
+                    username, password = base64.b64decode(data.strip(), validate=True).decode().split(':', 1)
                 except ValueError:
                     raise Unauthorized()
 
@@ -267,8 +267,10 @@ class Oidc(Auth):
                 session_id = session_manager.generate_session_id()
 
                 app_runner = writer.serve.app_runner(asgi_app)
-                await app_runner.init_session(InitSessionRequestPayload(
+                init_response = await app_runner.init_session(InitSessionRequestPayload(
                     cookies=request.cookies, headers=request.headers, proposedSessionId=session_id))
+                if init_response is None or init_response.status == "error":
+                    raise Unauthorized()
 
                 userinfo = {}
                 if self.url_userinfo:
