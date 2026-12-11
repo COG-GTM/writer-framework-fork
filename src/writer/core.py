@@ -16,7 +16,7 @@ import secrets
 import time
 import traceback
 import typing
-import urllib.request
+import urllib.parse
 from contextvars import ContextVar
 from multiprocessing.process import BaseProcess
 from types import ModuleType
@@ -1553,7 +1553,7 @@ class EventDeserialiser:
         return self._transform_number_change(ev)
 
     def _transform_webcam(self, ev) -> Any:
-        return urllib.request.urlopen(ev.payload).read()
+        return _decode_data_url(ev.payload)
 
     def _file_item_transform(self, file_item: WriterFileItem) -> Dict:
         data = file_item.get("data")
@@ -1562,7 +1562,7 @@ class EventDeserialiser:
         return {
             "name": file_item.get("name"),
             "type": file_item.get("type"),
-            "data": urllib.request.urlopen(data).read(),
+            "data": _decode_data_url(data),
         }
 
     def _transform_file_change(self, ev) -> List[Dict]:
@@ -1658,6 +1658,31 @@ class EventDeserialiser:
         if not isinstance(payload, str):
             return None
         return payload
+
+
+MAX_DATA_URL_DECODED_BYTES = 200 * 1024 * 1024
+
+
+def _decode_data_url(url: Any) -> bytes:
+    """
+    Decodes a client-supplied ``data:`` URL. Any other scheme is rejected so client
+    payloads can never make the server fetch local files or network resources.
+    """
+    if not isinstance(url, str) or url[:5].lower() != "data:":
+        raise ValueError("Only data: URLs are accepted.")
+    header, separator, payload = url[len("data:"):].partition(",")
+    if not separator and header:
+        raise ValueError("Malformed data: URL.")
+    if header.lower().endswith(";base64"):
+        base64_payload = urllib.parse.unquote_to_bytes(payload).translate(None, b" \t\n\r\x0b\x0c")
+        if len(base64_payload) // 4 * 3 > MAX_DATA_URL_DECODED_BYTES + 2:
+            raise ValueError("Data URL exceeds the maximum allowed size.")
+        data = base64.b64decode(base64_payload, validate=True)
+    else:
+        data = urllib.parse.unquote_to_bytes(payload)
+    if len(data) > MAX_DATA_URL_DECODED_BYTES:
+        raise ValueError("Data URL exceeds the maximum allowed size.")
+    return data
 
 
 class SessionManager:
