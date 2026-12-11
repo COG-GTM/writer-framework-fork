@@ -35,9 +35,10 @@ from urllib.parse import urlsplit
 
 import orjson
 import uvicorn
-from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, Security, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import Mount
+from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
@@ -217,7 +218,10 @@ def get_asgi_app(
                 detail={"summary": "Incorrect origin. Only local origins are allowed."},
             )
 
-    def _require_private_api_auth(request: Request) -> None:
+    def _require_private_api_auth(
+        request: Request,
+        provided_key: Optional[str] = Security(APIKeyHeader(name=PRIVATE_API_KEY_HEADER, auto_error=False)),
+    ) -> None:
         """
         Guard for /private/api/* routes, which run in both modes. Rejects
         cross-origin browser requests and requires WRITER_PRIVATE_API_KEY, sent as
@@ -233,7 +237,6 @@ def get_asgi_app(
                 status_code=403,
                 detail=f"Private API is disabled. Set {PRIVATE_API_KEY_ENV_VAR} to enable it.",
             )
-        provided_key = request.headers.get(PRIVATE_API_KEY_HEADER)
         request.state.private_api_key_in_authorization = provided_key is None
         if provided_key is None:
             scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
