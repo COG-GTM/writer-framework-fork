@@ -945,6 +945,15 @@ class TestEventDeserialiser:
         self.ed.transform(ev)
         assert ev.payload[0].get("data") == b"abcd"
 
+    def test_file_change_accepts_uppercase_data_url_scheme(self) -> None:
+        ev = WriterEvent(
+            type="wf-file-change",
+            instancePath=self.root_instance_path,
+            payload=[{"name": "x.txt", "type": "text/plain", "data": "DATA:text/plain;BASE64,YWJjZA=="}],
+        )
+        self.ed.transform(ev)
+        assert ev.payload[0].get("data") == b"abcd"
+
     def test_file_change_accepts_percent_escaped_base64_padding(self) -> None:
         ev = WriterEvent(
             type="wf-file-change",

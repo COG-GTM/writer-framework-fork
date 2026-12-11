@@ -1668,10 +1668,10 @@ def _decode_data_url(url: Any) -> bytes:
     Decodes a client-supplied ``data:`` URL. Any other scheme is rejected so client
     payloads can never make the server fetch local files or network resources.
     """
-    if not isinstance(url, str) or not url.startswith("data:"):
+    if not isinstance(url, str) or url[:5].lower() != "data:":
         raise ValueError("Only data: URLs are accepted.")
     header, _, payload = url[len("data:"):].partition(",")
-    if header.endswith(";base64"):
+    if header.lower().endswith(";base64"):
         payload = urllib.parse.unquote(payload)
         if len(payload) // 4 * 3 > MAX_DATA_URL_DECODED_BYTES + 2:
             raise ValueError("Data URL exceeds the maximum allowed size.")
