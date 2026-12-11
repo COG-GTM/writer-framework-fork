@@ -934,6 +934,26 @@ class TestEventDeserialiser:
         with pytest.raises(RuntimeError):
             self.ed.transform(ev)
 
+    def test_file_change_accepts_data_url_at_size_limit(self, monkeypatch) -> None:
+        import writer.core
+        monkeypatch.setattr(writer.core, "MAX_DATA_URL_DECODED_BYTES", 4)
+        ev = WriterEvent(
+            type="wf-file-change",
+            instancePath=self.root_instance_path,
+            payload=[{"name": "x.txt", "type": "text/plain", "data": "data:text/plain;base64,YWJjZA=="}],
+        )
+        self.ed.transform(ev)
+        assert ev.payload[0].get("data") == b"abcd"
+
+    def test_file_change_accepts_percent_escaped_base64_padding(self) -> None:
+        ev = WriterEvent(
+            type="wf-file-change",
+            instancePath=self.root_instance_path,
+            payload=[{"name": "x.txt", "type": "text/plain", "data": "data:text/plain;base64,YWJjZA%3D%3D"}],
+        )
+        self.ed.transform(ev)
+        assert ev.payload[0].get("data") == b"abcd"
+
     def test_file_change_accepts_empty_and_percent_encoded_data_urls(self) -> None:
         ev = WriterEvent(
             type="wf-file-change",

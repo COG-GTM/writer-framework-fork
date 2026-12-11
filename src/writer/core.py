@@ -1671,9 +1671,10 @@ def _decode_data_url(url: Any) -> bytes:
     if not isinstance(url, str) or not url.startswith("data:"):
         raise ValueError("Only data: URLs are accepted.")
     header, _, payload = url[len("data:"):].partition(",")
-    if len(payload) * 3 // 4 > MAX_DATA_URL_DECODED_BYTES:
-        raise ValueError("Data URL exceeds the maximum allowed size.")
     if header.endswith(";base64"):
+        payload = urllib.parse.unquote(payload)
+        if len(payload) // 4 * 3 > MAX_DATA_URL_DECODED_BYTES + 2:
+            raise ValueError("Data URL exceeds the maximum allowed size.")
         data = base64.b64decode(payload, validate=True)
     else:
         data = urllib.parse.unquote_to_bytes(payload)
