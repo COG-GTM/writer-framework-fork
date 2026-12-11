@@ -18,6 +18,10 @@ def _protected_app() -> fastapi.FastAPI:
     async def protected():
         return {"ok": True}
 
+    @app.post("/api/init")
+    async def init():
+        return {"ok": True}
+
     return app
 
 
@@ -130,6 +134,25 @@ class TestAuth:
 
             res = client.get("/protected", follow_redirects=False)
             assert res.status_code == 200
+
+    def test_oidc_session_cookie_is_single_use_after_init(self, monkeypatch):
+        app = _oidc_app(monkeypatch)
+        with fastapi.testclient.TestClient(app) as client:
+            res = client.get("/authorize?code=abc&state=xyz", follow_redirects=False)
+            assert res.cookies.get("session") is not None
+
+            assert client.post("/api/init", follow_redirects=False).status_code == 200
+            res = client.get("/protected", follow_redirects=False)
+            assert res.status_code in (302, 307)
+
+    def test_basicauth_without_configured_credentials_rejects(self):
+        app = _protected_app()
+        auth.BasicAuth(login=None, password=None, delay_after_failure=0, block_user_after_failure=False).register(
+            app, callback=lambda request, session_id, userinfo: None
+        )
+        with fastapi.testclient.TestClient(app) as client:
+            res = client.get("/protected", headers=_basic_auth_header("admin", "admin"))
+            assert res.status_code == 401
 
     @pytest.mark.parametrize("path,expected_path", [
         ("", "/"),

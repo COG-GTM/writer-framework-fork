@@ -127,8 +127,8 @@ class BasicAuth(Auth):
                 except ValueError:
                     raise Unauthorized()
 
-                is_login_valid = hmac.compare_digest(username.encode(), self.login.encode())
-                is_password_valid = hmac.compare_digest(password.encode(), self.password.encode())
+                is_login_valid = self.login is not None and hmac.compare_digest(username.encode(), self.login.encode())
+                is_password_valid = self.password is not None and hmac.compare_digest(password.encode(), self.password.encode())
                 if not (is_login_valid and is_password_valid):
                     raise Unauthorized()
 
@@ -190,9 +190,7 @@ class Oidc(Auth):
     unauthorized_action: Optional[Callable[[Request, Unauthorized], Response]] = None # Callback to build its own page when a user is not allowed
     issued_sessions: Dict[str, float] = dataclasses.field(default_factory=dict, init=False, repr=False) # Session ids issued by the OIDC callback {session_id: issued_at}
 
-    def _is_issued_session(self, session_id: Optional[str]) -> bool:
-        if session_id is None:
-            return False
+    def _is_issued_session(self, session_id: str) -> bool:
         issued_at = self.issued_sessions.get(session_id)
         if issued_at is None:
             return False
@@ -210,6 +208,7 @@ class Oidc(Auth):
         redirect_url = urljoin(self.host_url, self.callback_authorize)
         host_url_path = urlpath(self.host_url)
         callback_authorize_path = urljoin(host_url_path, self.callback_authorize)
+        init_session_path = urljoin(host_url_path, "api/init")
 
         auth_authorized_prefix_paths = []
         auth_authorized_routes = [callback_authorize_path]
@@ -246,9 +245,14 @@ class Oidc(Auth):
             session = request.cookies.get('session')
 
             is_one_of_url_prefix_allowed = any(request.url.path.startswith(url_prefix) for url_prefix in auth_authorized_prefix_paths)
-            if request.url.path in auth_authorized_routes or is_one_of_url_prefix_allowed or self._is_issued_session(session):
+            if request.url.path in auth_authorized_routes or is_one_of_url_prefix_allowed:
                 response: Response = await call_next(request)
                 return response
+            elif session is not None and self._is_issued_session(session):
+                if request.url.path == init_session_path:
+                    # /api/init consumes the cookie (and deletes it), so the grant is single-use
+                    self.issued_sessions.pop(session, None)
+                return await call_next(request)
             else:
                 url = self.authlib.create_authorization_url(self.url_authorize)
                 response = RedirectResponse(url=url[0])
