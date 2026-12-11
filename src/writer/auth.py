@@ -243,13 +243,15 @@ class Oidc(Auth):
         @asgi_app.middleware("http")
         async def oidc_middleware(request: Request, call_next):
             session = request.cookies.get('session')
+            # request.url.path is rebuilt from the Host header; route on the ASGI path instead
+            path = request.scope["path"]
 
-            is_one_of_url_prefix_allowed = any(request.url.path.startswith(url_prefix) for url_prefix in auth_authorized_prefix_paths)
-            if request.url.path in auth_authorized_routes or is_one_of_url_prefix_allowed:
+            is_one_of_url_prefix_allowed = any(path.startswith(url_prefix) for url_prefix in auth_authorized_prefix_paths)
+            if path in auth_authorized_routes or is_one_of_url_prefix_allowed:
                 response: Response = await call_next(request)
                 return response
             elif session is not None and self._is_issued_session(session):
-                if request.url.path == init_session_path and request.method == "POST":
+                if path == init_session_path and request.method == "POST":
                     # /api/init consumes the cookie (and deletes it), so the grant is single-use
                     self.issued_sessions.pop(session, None)
                 return await call_next(request)
