@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import dataclasses
+import hmac
 import logging
 import os.path
 import time
@@ -104,7 +106,6 @@ class BasicAuth(Auth):
 
         @asgi_app.middleware("http")
         async def basicauth_middleware(request: Request, call_next):
-            import base64
             client_ip = _client_ip(request)
 
             try:
@@ -121,12 +122,18 @@ class BasicAuth(Auth):
                 if scheme != 'Basic':
                     return HTMLResponse("", status.HTTP_401_UNAUTHORIZED, {"WWW-Authenticate": "Basic"})
 
-                username, password = base64.b64decode(data).decode().split(':', 1)
+                try:
+                    username, password = base64.b64decode(data, validate=True).decode().split(':', 1)
+                except ValueError:
+                    raise Unauthorized()
+
+                is_login_valid = hmac.compare_digest(username.encode(), self.login.encode())
+                is_password_valid = hmac.compare_digest(password.encode(), self.password.encode())
+                if not (is_login_valid and is_password_valid):
+                    raise Unauthorized()
+
                 if self.callback_func:
                     self.callback_func(request, session_id, {'username': username})
-                else:
-                    if username != self.login or password != self.password:
-                        raise Unauthorized()
 
                 return await call_next(request)
             except Unauthorized as exc:
@@ -181,7 +188,18 @@ class Oidc(Auth):
     authlib: OAuth2Session = None
     callback_func: Optional[Callable[[Request, str, dict], None]] = None # Callback to validate user authentication
     unauthorized_action: Optional[Callable[[Request, Unauthorized], Response]] = None # Callback to build its own page when a user is not allowed
+    issued_sessions: Dict[str, float] = dataclasses.field(default_factory=dict, init=False, repr=False) # Session ids issued by the OIDC callback {session_id: issued_at}
 
+    def _is_issued_session(self, session_id: Optional[str]) -> bool:
+        if session_id is None:
+            return False
+        issued_at = self.issued_sessions.get(session_id)
+        if issued_at is None:
+            return False
+        if time.time() - issued_at > session_manager.IDLE_SESSION_MAX_SECONDS:
+            self.issued_sessions.pop(session_id, None)
+            return False
+        return True
 
     def register(self,
                  asgi_app: WriterFastAPI,
@@ -228,7 +246,7 @@ class Oidc(Auth):
             session = request.cookies.get('session')
 
             is_one_of_url_prefix_allowed = any(request.url.path.startswith(url_prefix) for url_prefix in auth_authorized_prefix_paths)
-            if session is not None or request.url.path in auth_authorized_routes or is_one_of_url_prefix_allowed:
+            if request.url.path in auth_authorized_routes or is_one_of_url_prefix_allowed or self._is_issued_session(session):
                 response: Response = await call_next(request)
                 return response
             else:
@@ -257,6 +275,12 @@ class Oidc(Auth):
 
                 if self.url_userinfo:
                     app_runner.set_userinfo(session_id=session_id, userinfo=userinfo)
+
+                now = time.time()
+                for issued_session_id, issued_at in list(self.issued_sessions.items()):
+                    if now - issued_at > session_manager.IDLE_SESSION_MAX_SECONDS:
+                        self.issued_sessions.pop(issued_session_id, None)
+                self.issued_sessions[session_id] = now
 
                 response.set_cookie(key="session", value=session_id, httponly=True)
                 return response

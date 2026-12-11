@@ -728,6 +728,41 @@ class TestWriterState:
         json.dumps(cloned.mail)
 
 
+@pytest.fixture
+def internal_resource_urls(tmp_path):
+    """
+    URLs of resources only the server can reach: a local file, an internal HTTP
+    service and an FTP URL. The event deserialiser must never fetch any of them.
+    """
+    import http.server
+    import threading
+
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text("top secret")
+
+    class InternalHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"internal metadata")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), InternalHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield {
+            "file": secret_file.as_uri(),
+            "http": f"http://127.0.0.1:{server.server_address[1]}/latest/meta-data/",
+            "ftp": "ftp://127.0.0.1:1/file.txt",
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 class TestEventDeserialiser:
     root_instance_path = [{"componentId": "root", "instanceNumber": 0}]
     session.session_state = WriterState(raw_state_dict)
@@ -865,6 +900,52 @@ class TestEventDeserialiser:
         assert ev.payload[0].get("name") == "myfile.txt"
         assert ev.payload[0].get("type") == "text/plain"
         assert bytes(ev.payload[0].get("data")).decode("utf-8") == "hello world"
+
+    @pytest.mark.parametrize("scheme", ["file", "http", "ftp"])
+    def test_webcam_rejects_non_data_urls(self, scheme, internal_resource_urls) -> None:
+        ev = WriterEvent(
+            type="wf-webcam",
+            instancePath=self.root_instance_path,
+            payload=internal_resource_urls[scheme],
+        )
+        with pytest.raises(RuntimeError):
+            self.ed.transform(ev)
+        assert ev.payload == {}
+
+    @pytest.mark.parametrize("scheme", ["file", "http", "ftp"])
+    def test_file_change_rejects_non_data_urls(self, scheme, internal_resource_urls) -> None:
+        ev = WriterEvent(
+            type="wf-file-change",
+            instancePath=self.root_instance_path,
+            payload=[{"name": "x.txt", "type": "text/plain", "data": internal_resource_urls[scheme]}],
+        )
+        with pytest.raises(RuntimeError):
+            self.ed.transform(ev)
+        assert ev.payload == {}
+
+    def test_file_change_rejects_oversized_data_url(self, monkeypatch) -> None:
+        import writer.core
+        monkeypatch.setattr(writer.core, "MAX_DATA_URL_DECODED_BYTES", 4)
+        ev = WriterEvent(
+            type="wf-file-change",
+            instancePath=self.root_instance_path,
+            payload=[{"name": "x.txt", "type": "text/plain", "data": "data:text/plain;base64,aGVsbG8gd29ybGQ="}],
+        )
+        with pytest.raises(RuntimeError):
+            self.ed.transform(ev)
+
+    def test_file_change_accepts_empty_and_percent_encoded_data_urls(self) -> None:
+        ev = WriterEvent(
+            type="wf-file-change",
+            instancePath=self.root_instance_path,
+            payload=[
+                {"name": "empty.txt", "type": "", "data": "data:"},
+                {"name": "plain.txt", "type": "text/plain", "data": "data:,hello%20world"},
+            ],
+        )
+        self.ed.transform(ev)
+        assert ev.payload[0].get("data") == b""
+        assert ev.payload[1].get("data") == b"hello world"
 
     def test_date_change(self) -> None:
         ev_invalid = WriterEvent(
